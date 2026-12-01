@@ -1,5 +1,18 @@
 # Rutas de acceso a salud · Panamá
 
+
+## Acceso al proyecto
+
+| Presentación de la investigación | Simulador Python interactivo |
+|:---:|:---:|
+| [🌐 Abrir presentación web](https://rutas-salud-panama-dijkstra.vercel.app) | [🗺️ Abrir simulador completo](https://rutas-salud-panama-simulador.onrender.com) |
+| Vercel: artículo, metodología y resultados | Render: mapa, Dijkstra, BFS, Floyd-Warshall y experimentos |
+
+**Código y documentación:** disponibles en este repositorio.
+
+> Proyecto académico experimental. No utilizar para emergencias médicas reales.
+
+
 **Prototipo de investigación en Python** para estudiar algoritmos de camino mínimo y estructuras de datos aplicados a un conjunto de instalaciones de salud de la provincia de Panamá. El proyecto fue desarrollado como trabajo académico de equipo en la Universidad Tecnológica de Panamá (UTP).
 
 > **Importante:** Herramienta de investigación y docencia. El modelo de tráfico es **sintético**; la aplicación **no** proporciona información clínica ni se debe utilizar para determinar rutas de emergencia. Las instalaciones y horarios requieren verificación independiente.
