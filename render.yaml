@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: rutas-salud-panama-simulador
+    runtime: python
+    plan: free
+    buildCommand: python src/rutas_salud_panama_floyd.py --autotest
+    startCommand: python -u src/rutas_salud_panama_floyd.py --host 0.0.0.0 --port $PORT --no-browser
+    healthCheckPath: /health
+    envVars:
+      - key: RUTAS_PUBLIC_MODE
+        value: '1'
