@@ -1627,6 +1627,12 @@ def exportar_pdf_dataset(registros: list[dict], hallazgos: list[dict], ruta: str
 # ---------------------------------------------------------------------------
 MAX_BYTES_POST = 2_000_000
 
+# Alojamiento público: Render proporciona el hostname externo del servicio.
+# El modo local conserva el comportamiento original y sus pruebas.
+_HOST_PUBLICO = (os.environ.get("RUTAS_PUBLIC_HOSTNAME") or
+                 os.environ.get("RENDER_EXTERNAL_HOSTNAME") or "").strip().lower()
+_MODO_PUBLICO = os.environ.get("RUTAS_PUBLIC_MODE", "").strip().lower() in {"1", "true", "yes"}
+
 
 def guardar_correcciones(registros: list[dict], cambios, ruta: str) -> dict:
     """Valida y mezcla {nombre: {lat, lon, ...}} en el archivo de correcciones (escritura atómica)."""
@@ -1680,6 +1686,13 @@ def crear_servidor(host: str, puerto: int, html: str, registros: list[dict], rut
     lleva incrustada la página, un Host/Origin del propio servidor y un cuerpo de tamaño acotado,
     para que otra página abierta en el navegador no pueda escribir archivos ni gastar CPU."""
     cuerpo_html = html.encode("utf-8")
+    # Las pruebas internas usan un servidor local incluso cuando Render establece
+    # RUTAS_PUBLIC_MODE=1 durante el build. Solo la escucha no-local es pública.
+    servidor_publico = _MODO_PUBLICO and host not in ("127.0.0.1", "localhost", "::1")
+    # Las consultas intensivas pueden consumir CPU o depender de APIs públicas.
+    # En una demo abierta solo se procesan dos experimentos simultáneos.
+    import threading
+    cupos_experimentos = threading.BoundedSemaphore(2) if servidor_publico else None
 
     class Manejador(http.server.BaseHTTPRequestHandler):
         server_version = f"RutasSalud/{VERSION}"
@@ -1718,6 +1731,8 @@ def crear_servidor(host: str, puerto: int, html: str, registros: list[dict], rut
             ruta = urllib.parse.urlsplit(self.path).path
             if ruta in ("/", "/index.html"):
                 self._responder(200, cuerpo_html, "text/html; charset=utf-8")
+            elif ruta == "/health":
+                self._json(200, {"status": "ok", "service": "rutas-salud-panama"})
             elif ruta == "/favicon.ico":
                 self._responder(204)
             else:
@@ -1743,12 +1758,21 @@ def crear_servidor(host: str, puerto: int, html: str, registros: list[dict], rut
             ruta = urllib.parse.urlsplit(self.path).path
             try:
                 if ruta == "/experimento":
+                    if cupos_experimentos is not None:
+                        if not cupos_experimentos.acquire(blocking=False):
+                            return self._json(429, {"error": "El laboratorio está ocupado. Reintenta en unos momentos."})
+                        try:
+                            return self._json(200, ejecutar_laboratorio(datos, registros))
+                        finally:
+                            cupos_experimentos.release()
                     return self._json(200, ejecutar_laboratorio(datos, registros))
                 if ruta == "/pdf":
                     pdf = construir_pdf_ranking(datos)
                     return self._responder(200, pdf, "application/pdf",
                                            {"Content-Disposition": 'attachment; filename="informe_ruta_salud.pdf"'})
                 if ruta == "/correcciones":
+                    if servidor_publico:
+                        return self._json(403, {"error": "En la demostración pública no se guardan cambios globales de coordenadas. Usa el programa local para guardarlos."})
                     return self._json(200, guardar_correcciones(registros, datos, ruta_correcciones))
                 # NUEVO: diagnóstico de coordenadas en JSON (antes solo se imprimía en la terminal).
                 if ruta == "/validar_coordenadas":
@@ -1768,6 +1792,12 @@ def crear_servidor(host: str, puerto: int, html: str, registros: list[dict], rut
     httpd = http.server.ThreadingHTTPServer((host, puerto), Manejador)
     p = httpd.server_address[1]
     Manejador.hosts_permitidos = {f"{h}:{p}" for h in {host, "127.0.0.1", "localhost"}}
+    # Detrás del proxy HTTPS de Render, la cabecera Host lleva el dominio
+    # público sin el puerto interno; no se permite cualquier dominio.
+    if _HOST_PUBLICO:
+        if not re.fullmatch(r"[a-z0-9.-]+", _HOST_PUBLICO):
+            raise ValueError("RUTAS_PUBLIC_HOSTNAME inválido: se espera solo el dominio, sin https://")
+        Manejador.hosts_permitidos.update({_HOST_PUBLICO, f"{_HOST_PUBLICO}:443"})
     return httpd
 
 
@@ -1784,6 +1814,7 @@ import tracemalloc as _lab_tracemalloc
 _LAB_CACHE: dict[tuple, dict] = {}
 _LAB_LOCK = _lab_threading.RLock()
 _LAB_OVERPASS = "https://overpass-api.de/api/interpreter"
+_LAB_OVERPASS_ALTERNATIVO = "https://overpass.private.coffee/api/interpreter"
 _LAB_TAMANIO_MAX_KM = 11.0  # red local; no descargar toda la provincia vía demo
 _LAB_MAX_NODOS = 34000
 _LAB_VELOCIDADES = {
@@ -1902,22 +1933,46 @@ def _lab_obtener_red(origen, destino):
     bbox = ",".join(f"{v:.5f}" for v in caja)
     consulta = f'[out:json][timeout:30];way["highway"~"^({filtrado})$"]({bbox});(._;>;);out body;'
     datos = urllib.parse.urlencode({"data": consulta}).encode("utf-8")
-    req = urllib.request.Request(_LAB_OVERPASS, data=datos,
-             headers={"User-Agent": "UTP-RutasSalud-Laboratorio/4.0 (educational)",
-                      "Content-Type": "application/x-www-form-urlencoded",
-                      "Accept": "application/json"}, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=43) as resp:
-            cuerpo = resp.read(20_000_001)
-            if len(cuerpo) > 20_000_000:
-                raise ValueError("La consulta superó 20 MB. Reduce la distancia entre los puntos.")
-            recibido = json.loads(cuerpo)
-    except urllib.error.HTTPError as exc:
-        raise ValueError(f"Overpass respondió HTTP {exc.code}. Puede estar ocupado; reintenta más tarde.") from exc
-    except (urllib.error.URLError, TimeoutError) as exc:
-        raise ValueError("No se pudo descargar la red de OpenStreetMap. Revisa tu conexión o intenta más tarde.") from exc
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError("Overpass no devolvió datos viales JSON válidos.") from exc
+    # Las instancias publicas de Overpass son externas y pueden saturarse.
+    # Consultar una sola vez cada proveedor; no lanzar reintentos en bucle.
+    recibido = None
+    fallos = []
+    for servidor, espera in ((_LAB_OVERPASS, 32), (_LAB_OVERPASS_ALTERNATIVO, 43)):
+        req = urllib.request.Request(
+            servidor, data=datos,
+            headers={"User-Agent": "UTP-RutasSalud-Laboratorio/4.0 (educational)",
+                     "Content-Type": "application/x-www-form-urlencoded",
+                     "Accept": "application/json"},
+            method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=espera) as resp:
+                cuerpo = resp.read(20_000_001)
+                if len(cuerpo) > 20_000_000:
+                    raise ValueError("La consulta supero 20 MB. Reduce la distancia entre los puntos.")
+                recibido = json.loads(cuerpo)
+            if not isinstance(recibido, dict) or not isinstance(recibido.get("elements"), list):
+                raise ValueError("Overpass devolvio un JSON sin elementos de red vial.")
+            break
+        except urllib.error.HTTPError as exc:
+            fallos.append(f"{urllib.parse.urlparse(servidor).hostname}: HTTP {exc.code}")
+            if exc.code not in (406, 408, 429, 500, 502, 503, 504):
+                raise ValueError(f"Overpass rechazo la consulta (HTTP {exc.code}).") from exc
+        except (urllib.error.URLError, TimeoutError) as exc:
+            fallos.append(f"{urllib.parse.urlparse(servidor).hostname}: sin conexion o timeout")
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            fallos.append(f"{urllib.parse.urlparse(servidor).hostname}: respuesta no valida")
+        except ValueError as exc:
+            # Una respuesta malformada permite intentar el alternativo;
+            # un exceso de datos es un problema de tamano, no del proveedor.
+            if "20 MB" in str(exc):
+                raise
+            fallos.append(f"{urllib.parse.urlparse(servidor).hostname}: {exc}")
+    if recibido is None or not isinstance(recibido, dict) or not isinstance(recibido.get("elements"), list):
+        detalle = "; ".join(fallos)
+        raise ValueError(
+            "No se pudo obtener la red de calles desde ninguno de los dos servidores Overpass "
+            f"({detalle}). Espera un minuto y reintenta con dos puntos mas cercanos. "
+            "La ruta normal del mapa no se modifico.")
     grafo = _lab_grafo_osm(recibido.get("elements", []))
     with _LAB_LOCK:
         if len(_LAB_CACHE) >= 4:
